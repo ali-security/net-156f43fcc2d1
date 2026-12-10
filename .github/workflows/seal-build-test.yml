@@ -1,0 +1,150 @@
+name: seal-build-test
+
+# Upstream golang.org/x/net has no GitHub Actions CI (it is tested on Go's LUCI
+# builders with `go test ./...`). This workflow mirrors that: build every
+# package, run the full test suite on the Go releases supported at release
+# time (go.mod declares go 1.24.0; x/ repos support the two latest releases),
+# and produce the proxy-style module zip with golang.org/x/mod/zip.CreateFromDir.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build-test:
+    name: go ${{ matrix.go }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        go: ["1.24.x", "1.25.x"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Produce module zip
+        if: matrix.go == '1.24.x'
+        run: |
+          set -euo pipefail
+          # Copy the module tree without .git and without this workflow file,
+          # which is build scaffolding and is not part of the published module.
+          SRC="$RUNNER_TEMP/modsrc"
+          mkdir -p "$SRC"
+          tar --exclude=./.git -cf - . | tar -xf - -C "$SRC"
+          # Upstream ships no .github directory, so the whole dir is ours.
+          rm -rf "$SRC/.github"
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$HELPER" "$RUNNER_TEMP/build_output"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$HELPER"
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.28.0
+          go run . golang.org/x/net v0.45.0 "$SRC" "$RUNNER_TEMP/build_output/v0.45.0.zip"
+          unzip -l "$RUNNER_TEMP/build_output/v0.45.0.zip" | tail -1
+
+      - name: Upload module zip
+        if: matrix.go == '1.24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/build_output/v0.45.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: |
+          go version
+          go build ./...
+
+      - name: Prepare network for raw-socket / IPv6 tests
+        run: |
+          # ipv4/ipv6/icmp tests need IPv6 on loopback, unprivileged ICMP
+          # sockets and raw sockets (they skip otherwise), so enable them.
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0
+          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=0
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          ip addr show lo
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          JSON="$RUNNER_TEMP/test.json"
+          LOG="$RUNNER_TEMP/test.log"
+          # Test binaries run as root (go test -exec sudo) so the raw-socket
+          # tests in ipv4/ipv6/icmp/route execute instead of skipping.
+          set +e
+          if [ -n "$TEST_FILTER" ]; then
+            go test -json -exec "sudo --preserve-env" -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 \
+              | tee "$JSON" | jq -Rrj 'fromjson? // (. + "\n") | if type == "object" then (.Output // empty) else . end' | tee "$LOG"
+          else
+            go test -json -exec "sudo --preserve-env" ./... 2>&1 \
+              | tee "$JSON" | jq -Rrj 'fromjson? // (. + "\n") | if type == "object" then (.Output // empty) else . end' | tee "$LOG"
+          fi
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ -n "$TEST_FILTER" ]; then
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$LOG" || { echo "selected test $t did not run"; rc=1; }
+            done
+          fi
+          EV="$RUNNER_TEMP/events.json"
+          jq -Rc 'fromjson? | select(type == "object")' "$JSON" > "$EV"
+          echo
+          echo "==================== SKIPPED TESTS (package test: reason) ===================="
+          jq -rs '
+            map(select(.Test != null)) | group_by([.Package, .Test])
+            | map(select(any(.[]; .Action == "skip")))
+            | .[]
+            | "SKIP \(.[0].Package | sub("^golang.org/x/net/"; "")) \(.[0].Test): "
+              + ([.[] | .Output // empty | select(test("^\\s+\\S+\\.go:[0-9]+: ")) | sub("^\\s+"; "") | rtrimstr("\n")]
+                 | if length == 0 then "(parent test skipped/subtest skipped without message)" else join(" | ") end)
+          ' "$EV"
+          echo "==================== TEST SUMMARY ===================="
+          jq -rs '
+            def top: (.Test | contains("/") | not);
+            "packages ok: \(map(select(.Test == null and .Action == "pass")) | length), packages failed: \(map(select(.Test == null and .Action == "fail")) | length), packages without tests: \(map(select(.Test == null and .Action == "skip")) | length)",
+            "TEST SUMMARY: passed=\(map(select(.Test != null and .Action == "pass" and top)) | length) (top-level), failed=\(map(select(.Test != null and .Action == "fail" and top)) | length), skipped=\(map(select(.Test != null and .Action == "skip" and top)) | length) (top-level); subtests passed=\(map(select(.Test != null and .Action == "pass" and (top | not))) | length), subtests skipped=\(map(select(.Test != null and .Action == "skip" and (top | not))) | length)"
+          ' "$EV"
+          echo "go test exit status: $rc"
+          exit $rc
